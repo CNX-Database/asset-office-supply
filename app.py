@@ -1,4 +1,5 @@
 import hmac
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -20,14 +21,29 @@ ss = st.session_state
 ss.setdefault("cart", {})
 
 
+@st.cache_resource
+def holder():
+    return {"conn": None, "lock": threading.Lock()}
+
+
+def connect():
+    return psycopg2.connect(st.secrets["DATABASE_URL"], cursor_factory=RealDictCursor,
+                            connect_timeout=10, keepalives=1, keepalives_idle=30,
+                            keepalives_interval=10, keepalives_count=3)
+
+
 @contextmanager
 def db():
-    conn = psycopg2.connect(st.secrets["DATABASE_URL"], cursor_factory=RealDictCursor)
-    try:
+    h = holder()
+    with h["lock"]:            # ใช้ connection ร่วมกัน จึงเข้าทีละคำสั่ง
+        conn = h["conn"]
+        try:
+            with conn, conn.cursor() as cur:
+                cur.execute("SELECT 1")
+        except (AttributeError, psycopg2.Error):   # ยังไม่เคยต่อ หรือสายหลุด
+            conn = h["conn"] = connect()
         with conn, conn.cursor() as cur:   # สำเร็จ = commit, error = rollback
             yield cur
-    finally:
-        conn.close()
 
 
 def query(sql, args=()):
@@ -86,11 +102,12 @@ def go_home():
     go()
 
 
-def set_qty(code):
-    if ss[f"q_{code}"]:
-        ss.cart[code] = ss[f"q_{code}"]
-    else:
-        ss.cart.pop(code, None)
+def add_to_cart(codes):
+    for code in codes:
+        if ss[f"q_{code}"]:
+            ss.cart[code] = ss[f"q_{code}"]
+        else:
+            ss.cart.pop(code, None)
 
 
 def pending_lines(dept):
@@ -154,15 +171,19 @@ def request_page():
     cat = c1.selectbox("หมวดหมู่", sorted({s["category"] for s in stock}))
     group = c2.selectbox("Item Group", sorted(
         {s["item_group"] for s in stock if s["category"] == cat}))
-    for s in stock:
-        if s["category"] != cat or s["item_group"] != group:
-            continue
-        code, avail = s["item_code"], max(s["available"], 0)
-        ss[f"q_{code}"] = min(ss.cart.get(code, 0), avail)
-        left, right = st.columns([4, 1])
-        left.markdown(f"**{s['name']}**  \n{code} | คงเหลือให้เบิก {avail} {s['unit']}")
-        right.number_input("จำนวน", min_value=0, max_value=avail, step=1, key=f"q_{code}",
-                           disabled=avail == 0, on_change=set_qty, args=(code,))
+    items = [s for s in stock if s["category"] == cat and s["item_group"] == group]
+    # อยู่ใน form: กด + / - แล้วหน้าไม่โหลดใหม่ จนกว่าจะกดปุ่มเพิ่ม
+    with st.form(f"pick_{cat}_{group}", border=False):
+        for s in items:
+            code, avail = s["item_code"], max(s["available"], 0)
+            ss[f"q_{code}"] = min(ss.cart.get(code, 0), avail)
+            left, right = st.columns([4, 1])
+            left.markdown(f"**{s['name']}**  \n{code} | คงเหลือให้เบิก {avail} {s['unit']}")
+            right.number_input("จำนวน", min_value=0, max_value=avail, step=1,
+                               key=f"q_{code}", disabled=avail == 0)
+        st.form_submit_button("➕ เพิ่มลงรายการเบิก", type="primary",
+                              on_click=add_to_cart,
+                              args=([s["item_code"] for s in items],))
 
     # 5) สรุปและยืนยัน
     if not ss.cart:
