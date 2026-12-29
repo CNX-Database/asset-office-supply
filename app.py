@@ -37,10 +37,14 @@ def db():
     h = holder()
     with h["lock"]:            # ใช้ connection ร่วมกัน จึงเข้าทีละคำสั่ง
         conn = h["conn"]
-        try:
-            with conn, conn.cursor() as cur:
-                cur.execute("SELECT 1")
-        except (AttributeError, psycopg2.Error):   # ยังไม่เคยต่อ หรือสายหลุด
+        alive = conn is not None and not conn.closed
+        if alive:
+            try:                       # เช็กว่าสายยังไม่หลุด
+                with conn, conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+            except psycopg2.Error:
+                alive = False
+        if not alive:
             conn = h["conn"] = connect()
         with conn, conn.cursor() as cur:   # สำเร็จ = commit, error = rollback
             yield cur
