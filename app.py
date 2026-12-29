@@ -32,28 +32,83 @@ def connect():
                             keepalives_interval=10, keepalives_count=3)
 
 
+def open_conn():
+    h = holder()
+    if h["conn"] is None or h["conn"].closed:
+        h["conn"] = connect()
+        h["conn"].autocommit = True    # การอ่านใช้รอบเดียว ไม่ต้อง BEGIN/COMMIT
+    return h["conn"]
+
+
 @contextmanager
 def db():
+    """สำหรับบันทึกข้อมูล: สำเร็จ = commit, error = rollback"""
     h = holder()
-    with h["lock"]:            # ใช้ connection ร่วมกัน จึงเข้าทีละคำสั่ง
-        conn = h["conn"]
-        alive = conn is not None and not conn.closed
-        if alive:
-            try:                       # เช็กว่าสายยังไม่หลุด
-                with conn, conn.cursor() as cur:
-                    cur.execute("SELECT 1")
-            except psycopg2.Error:
-                alive = False
-        if not alive:
-            conn = h["conn"] = connect()
-        with conn, conn.cursor() as cur:   # สำเร็จ = commit, error = rollback
+    with h["lock"]:
+        try:
+            with open_conn().cursor() as cur:
+                cur.execute("SELECT 1")
+        except (psycopg2.OperationalError, psycopg2.InterfaceError):
+            h["conn"] = None
+        conn = open_conn()
+        with conn, conn.cursor() as cur:
             yield cur
+    st.cache_data.clear()              # ข้อมูลเปลี่ยนแล้ว ล้าง cache
 
 
+def fresh(sql, args=()):
+    h = holder()
+    with h["lock"]:
+        for attempt in (1, 2):
+            try:
+                with open_conn().cursor() as cur:
+                    cur.execute(sql, args)
+                    return [dict(r) for r in cur.fetchall()]
+            except (psycopg2.OperationalError, psycopg2.InterfaceError):
+                h["conn"] = None       # สายหลุด ต่อใหม่แล้วลองอีกครั้ง
+                if attempt == 2:
+                    raise
+
+
+@st.cache_data(ttl=30, show_spinner=False)
 def query(sql, args=()):
+    return fresh(sql, args)
+
+
+@st.cache_resource(show_spinner=False)
+def init_db():
+    """สร้างตารางประวัติการแก้ไข และเพิ่มประเภท adjust (ทำครั้งเดียวตอนเปิดเว็บ)"""
     with db() as cur:
-        cur.execute(sql, args)
-        return cur.fetchall()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS public.asset_audit_log (
+              id SERIAL PRIMARY KEY, changed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+              changed_by TEXT NOT NULL, table_name TEXT NOT NULL, record_key TEXT NOT NULL,
+              field TEXT NOT NULL, old_value TEXT, new_value TEXT, reason TEXT);
+            ALTER TABLE public.asset_stock_movements
+              DROP CONSTRAINT IF EXISTS asset_stock_movements_movement_type_check;
+            ALTER TABLE public.asset_stock_movements
+              ADD CONSTRAINT asset_stock_movements_movement_type_check
+              CHECK (movement_type IN ('opening','receive','issue','adjust'));""")
+
+
+def log(cur, who, table, key, field, old, new, reason=""):
+    cur.execute("INSERT INTO public.asset_audit_log (changed_by, table_name, record_key, "
+                "field, old_value, new_value, reason) VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (who, table, str(key), field, None if old is None else str(old),
+                 None if new is None else str(new), reason))
+
+
+def move(cur, code, change, kind, who, req_id=None):
+    """ปรับ stock จริง + บันทึกการเคลื่อนไหว คืนค่ายอดใหม่"""
+    cur.execute("UPDATE public.asset_items SET on_hand = on_hand + %s "
+                "WHERE item_code=%s RETURNING on_hand", (change, code))
+    new = cur.fetchone()["on_hand"]
+    cur.execute("INSERT INTO public.asset_stock_movements (item_code, qty_change, "
+                "movement_type, req_id, created_by) VALUES (%s,%s,%s,%s,%s)",
+                (code, change, kind, req_id, who))
+    log(cur, who, "สินค้า", code, "on_hand", new - change, new,
+        f"ใบเบิก {req_id}" if req_id else kind)
+    return new
 
 
 def submit_request(emp_code, dept, cart):
@@ -86,13 +141,11 @@ def decide(req_id, approve, qtys, staff):
                 cur.execute("UPDATE public.asset_requisition_lines SET approved_qty=%s "
                             "WHERE req_id=%s AND item_code=%s", (qty, req_id, code))
                 if qty:
-                    cur.execute("UPDATE public.asset_items SET on_hand = on_hand - %s "
-                                "WHERE item_code=%s", (qty, code))
-                    cur.execute("INSERT INTO public.asset_stock_movements (item_code, qty_change, "
-                                "movement_type, req_id, created_by) VALUES (%s,%s,'issue',%s,%s)",
-                                (code, -qty, req_id, staff))
-        cur.execute("UPDATE public.asset_requisitions SET status=%s, decided_at=now(), decided_by=%s "
-                    "WHERE id=%s", ("approved" if approve else "rejected", staff, req_id))
+                    move(cur, code, -qty, "issue", staff, req_id)
+        result = "approved" if approve else "rejected"
+        cur.execute("UPDATE public.asset_requisitions SET status=%s, decided_at=now(), "
+                    "decided_by=%s WHERE id=%s", (result, staff, req_id))
+        log(cur, staff, "ใบเบิก", req_id, "status", "pending", result)
 
 
 def go(**state):
@@ -139,7 +192,7 @@ def request_page():
         for n, row in enumerate(rows):
             d = row["name"]
             cols[n % 3].button(f"{ICONS.get(d, '🏢')} {d}", key=f"dept_{n}",
-                               use_container_width=True, on_click=go, kwargs={"dept": d})
+                               width="stretch", on_click=go, kwargs={"dept": d})
         return
 
     dept = ss.dept
@@ -161,7 +214,7 @@ def request_page():
     st.subheader("รายการของฝ่ายที่รอ ASSET อนุมัติ")
     pending = pending_lines(dept)
     if pending:
-        st.dataframe(pending, hide_index=True, use_container_width=True)
+        st.dataframe(pending, hide_index=True, width="stretch")
     else:
         st.caption("ไม่มีรายการค้าง")
 
@@ -231,7 +284,7 @@ def stock_tab():
     shown = [{k: v for k, v in r.items() if k != "low"} for r in rows
              if (not only_low or r["low"])
              and search in f"{r['รหัส']} {r['สินค้า']}".lower()]
-    st.dataframe(shown, hide_index=True, use_container_width=True)
+    st.dataframe(shown, hide_index=True, width="stretch")
     if shown:
         csv_button(shown, "stock.csv")
 
@@ -266,89 +319,225 @@ def report_tab():
         st.subheader("ยอดจ่ายจริงแยกตามฝ่าย")
         st.dataframe(paid.groupby(["ฝ่าย", "รหัส", "สินค้า", "หน่วย"], as_index=False,
                                   dropna=False)["จ่าย"].sum(),
-                     hide_index=True, use_container_width=True)
+                     hide_index=True, width="stretch")
     st.subheader("รายการใบเบิกทั้งหมด")
-    st.dataframe(df, hide_index=True, use_container_width=True)
+    st.dataframe(df, hide_index=True, width="stretch")
     csv_button(rows, "requisitions.csv")
+
+
+def done(message):
+    ss.flash_admin = message
+    ss.pop("snap", None)
+    ss.ver = ss.get("ver", 0) + 1
+    st.rerun()
+
+
+def approve_tab():
+    rows = query("""SELECT r.id, r.department, e.name_th, l.item_code, l.qty,
+                           i.name, i.unit, i.on_hand
+                    FROM public.asset_requisitions r
+                    JOIN public.asset_employees e USING (emp_code)
+                    JOIN public.asset_requisition_lines l ON l.req_id = r.id
+                    JOIN public.asset_items i USING (item_code)
+                    WHERE r.status='pending' ORDER BY r.id, l.item_code""")
+    if not rows:
+        st.caption("ไม่มีใบเบิกค้าง")
+    for rid in dict.fromkeys(r["id"] for r in rows):
+        lines = [r for r in rows if r["id"] == rid]
+        head = lines[0]
+        with st.expander(f"ใบเบิก {rid} | {head['department']} | {head['name_th']}"):
+            with st.form(f"req_{rid}", border=False):
+                qtys = {x["item_code"]: st.number_input(
+                    f"{x['name']} (ขอ {x['qty']} {x['unit']}, stock จริง {x['on_hand']})",
+                    0, x["qty"], x["qty"], key=f"a_{rid}_{x['item_code']}") for x in lines}
+                a, b = st.columns(2)
+                ok = a.form_submit_button("ยืนยันการจ่าย", type="primary")
+                no = b.form_submit_button("ไม่อนุมัติ")
+            if ok or no:
+                try:
+                    decide(rid, ok, qtys, ss.admin)
+                except (ValueError, psycopg2.errors.CheckViolation) as err:
+                    st.error(f"ทำรายการไม่ได้ (stock อาจไม่พอ): {err}")
+                else:
+                    done(f"บันทึกใบเบิก {rid} แล้ว")
+
+
+def receive_tab():
+    items = {r["item_code"]: r for r in query(
+        "SELECT item_code, name, on_hand FROM public.asset_items ORDER BY item_code")}
+    with st.form("receive", clear_on_submit=True):
+        code = st.selectbox("สินค้า", list(items), format_func=lambda c:
+                            f"{c} {items[c]['name']} (stock {items[c]['on_hand']})")
+        qty = st.number_input("จำนวนรับเข้า", min_value=0, step=1)
+        ok = st.form_submit_button("บันทึกรับเข้า")
+    if ok and qty:
+        with db() as cur:
+            move(cur, code, qty, "receive", ss.admin)
+        done(f"รับเข้า {code} จำนวน {qty} แล้ว")
+
+
+# (ชื่อคอลัมน์, ชื่อช่อง, ชนิด)
+ITEM_FIELDS = [("name", "ชื่อสินค้า", "text"), ("category", "หมวดหมู่", "text"),
+               ("item_group", "Item Group", "text"), ("unit", "หน่วยนับ", "text"),
+               ("location", "สถานที่จัดเก็บ", "text"), ("on_hand", "stock จริง", "int"),
+               ("reorder_point", "จุดสั่งซื้อ", "num"), ("unit_price", "ราคาต่อหน่วย", "num"),
+               ("active", "ใช้งาน", "bool")]
+EMP_FIELDS = [("name_th", "ชื่อ (ไทย)", "text"), ("name_en", "ชื่อ (อังกฤษ)", "text"),
+              ("department", "ฝ่าย", "dept"), ("emp_group", "Group", "text"),
+              ("function_type", "Function", "text"), ("position", "ตำแหน่ง", "text"),
+              ("company", "สังกัด", "text"), ("active", "ใช้งาน", "bool")]
+REQUIRED = {"name", "category", "item_group", "name_th"}
+
+
+def field_input(label, kind, value, key):
+    if kind == "bool":
+        return st.checkbox(label, value=True if value is None else value, key=key)
+    if kind == "int":
+        return int(st.number_input(label, min_value=0, value=int(value or 0), step=1, key=key))
+    if kind == "num":
+        return st.number_input(label, min_value=0.0, value=None if value is None
+                               else float(value), key=key)
+    if kind == "dept":
+        depts = [r["name"] for r in query(
+            "SELECT name FROM public.asset_departments ORDER BY sort_order, name")]
+        return st.selectbox(label, depts, index=depts.index(value) if value in depts else 0,
+                            key=key)
+    return st.text_input(label, value=value or "", key=key).strip()
+
+
+def editor(title, table, pk, pk_label, fields, name_col):
+    listing = {r[pk]: r[name_col] for r in query(
+        f"SELECT {pk}, {name_col} FROM public.{table} ORDER BY {pk}")}
+    NEW = "__new__"
+    choice = st.selectbox(f"เลือก{title}", [NEW] + list(listing), key=f"pick_{table}",
+                          format_func=lambda k: f"➕ เพิ่ม{title}ใหม่" if k == NEW
+                          else f"{k} {listing[k]}")
+    # จำค่าที่แสดงตอนเปิดฟอร์ม เพื่อเทียบว่าแก้จากอะไรเป็นอะไร
+    if ss.get("snap", (None,))[0] != (table, choice):
+        row = {} if choice == NEW else fresh(
+            f"SELECT * FROM public.{table} WHERE {pk}=%s", (choice,))[0]
+        ss.snap = ((table, choice), row)
+    old = ss.snap[1]
+    prefix = f"{table}_{choice}_{ss.get('ver', 0)}"
+    with st.form(prefix):
+        key = st.text_input(pk_label, key=f"{prefix}_pk").strip().upper() \
+            if choice == NEW else choice
+        new = {col: field_input(label, kind, old.get(col), f"{prefix}_{col}")
+               for col, label, kind in fields}
+        reason = st.text_input("เหตุผลที่แก้ไข (บังคับเมื่อแก้ stock)", key=f"{prefix}_why")
+        ok = st.form_submit_button("บันทึก", type="primary")
+    if not ok:
+        return
+
+    def same(col, x, y):
+        if x in (None, "") and y in (None, ""):
+            return True
+        return float(x) == float(y) if col in ("reorder_point", "unit_price") \
+            and None not in (x, y) else x == y
+
+    if not key or any(not new[c] for c, _, _ in fields if c in REQUIRED):
+        st.error("กรอกรหัสและชื่อ / หมวดหมู่ / Item Group ให้ครบ")
+    elif table == "asset_employees" and not key.startswith("TH"):
+        st.error("เพิ่มได้เฉพาะพนักงานรหัส TH")
+    elif choice == NEW and key in listing:
+        st.error("รหัสนี้มีอยู่แล้ว")
+    elif choice == NEW:
+        cols = [pk] + list(new)
+        with db() as cur:
+            cur.execute(f"INSERT INTO public.{table} ({','.join(cols)}) VALUES "
+                        f"({','.join(['%s'] * len(cols))})", [key] + list(new.values()))
+            log(cur, ss.admin, title, key, "เพิ่มใหม่", None,
+                ", ".join(f"{k}={v}" for k, v in new.items()), reason)
+            if new.get("on_hand"):
+                cur.execute("INSERT INTO public.asset_stock_movements (item_code, qty_change, "
+                            "movement_type, created_by) VALUES (%s,%s,'opening',%s)",
+                            (key, new["on_hand"], ss.admin))
+        done(f"เพิ่ม{title} {key} แล้ว")
+    else:
+        changed = {c: v for c, v in new.items() if not same(c, old.get(c), v)}
+        if not changed:
+            st.info("ไม่มีข้อมูลที่เปลี่ยน")
+        elif "on_hand" in changed and not reason.strip():
+            st.error("กรุณาใส่เหตุผลที่ปรับ stock")
+        else:
+            try:
+                with db() as cur:
+                    cur.execute(f"SELECT * FROM public.{table} WHERE {pk}=%s FOR UPDATE", (key,))
+                    now = cur.fetchone()
+                    if any(now[c] != old[c] for c in changed):
+                        raise ValueError
+                    for col, value in changed.items():
+                        cur.execute(f"UPDATE public.{table} SET {col}=%s WHERE {pk}=%s",
+                                    (value, key))
+                        log(cur, ss.admin, title, key, col, old[col], value, reason)
+                    if "on_hand" in changed:
+                        cur.execute("INSERT INTO public.asset_stock_movements (item_code, "
+                                    "qty_change, movement_type, created_by) "
+                                    "VALUES (%s,%s,'adjust',%s)",
+                                    (key, changed["on_hand"] - old["on_hand"], ss.admin))
+            except ValueError:
+                ss.pop("snap", None)
+                st.error("มีคนแก้ข้อมูลนี้ระหว่างนั้น กรุณาเลือกใหม่แล้วตรวจอีกครั้ง")
+            else:
+                done(f"แก้ไข {key} แล้ว")
+
+
+def log_tab():
+    rows = query("""SELECT to_char(changed_at AT TIME ZONE 'Asia/Bangkok',
+                           'DD/MM/YYYY HH24:MI') AS "เวลา", changed_by AS "ผู้แก้",
+                           table_name AS "ข้อมูล", record_key AS "รหัส", field AS "ช่อง",
+                           old_value AS "จาก", new_value AS "เป็น", reason AS "เหตุผล"
+                    FROM public.asset_audit_log ORDER BY id DESC LIMIT 1000""")
+    if not rows:
+        st.caption("ยังไม่มีการแก้ไข")
+        return
+    st.dataframe(rows, hide_index=True, width="stretch")
+    csv_button(rows, "audit_log.csv")
 
 
 def asset_page():
     st.button("← หน้าหลัก", on_click=go_home)
     st.title("Admin (ASSET)")
-    password = st.text_input("รหัสผ่าน ASSET", type="password")
-    if not hmac.compare_digest(password.encode(), st.secrets["ASSET_PASSWORD"].encode()):
-        st.info("กรอกรหัสผ่านเพื่อเข้าใช้งาน")
+    if "admin" not in ss:
+        with st.form("login"):
+            password = st.text_input("รหัสผ่าน ASSET", type="password")
+            name = st.text_input("ชื่อผู้ทำรายการ").strip()
+            ok = st.form_submit_button("เข้าสู่ระบบ", type="primary")
+        if ok:
+            if name and hmac.compare_digest(password.encode(),
+                                            st.secrets["ASSET_PASSWORD"].encode()):
+                ss.admin = name
+                st.rerun()
+            st.error("รหัสผ่านไม่ถูกต้อง หรือยังไม่ได้ใส่ชื่อ")
         return
-    staff = st.text_input("ชื่อผู้ทำรายการ").strip()
-    if msg := ss.pop("flash", None):
+    a, b = st.columns([5, 1])
+    a.caption(f"ผู้ทำรายการ: {ss.admin}")
+    b.button("ออกจากระบบ", on_click=ss.pop, args=("admin",))
+    if msg := ss.pop("flash_admin", None):
         st.success(msg)
-    tab_approve, tab_stock, tab_report, tab_receive = st.tabs(
-        ["รออนุมัติ", "Stock", "ยอดการเบิก", "รับเข้าสินค้า"])
-
-    with tab_approve:
-        reqs = query("""SELECT r.id, r.department, e.name_th FROM public.asset_requisitions r
-                        JOIN public.asset_employees e USING (emp_code)
-                        WHERE r.status='pending' ORDER BY r.id""")
-        if not reqs:
-            st.caption("ไม่มีใบเบิกค้าง")
-        for r in reqs:
-            with st.expander(f"ใบเบิก {r['id']} | {r['department']} | {r['name_th']}"):
-                lines = query("""SELECT l.item_code, l.qty, i.name, i.unit, i.on_hand
-                                 FROM public.asset_requisition_lines l
-                                 JOIN public.asset_items i USING (item_code)
-                                 WHERE l.req_id=%s ORDER BY l.item_code""", (r["id"],))
-                qtys = {}
-                for x in lines:
-                    qtys[x["item_code"]] = st.number_input(
-                        f"{x['name']} (ขอ {x['qty']} {x['unit']}, stock จริง {x['on_hand']})",
-                        0, x["qty"], x["qty"], key=f"a_{r['id']}_{x['item_code']}")
-                a, b = st.columns(2)
-                ok = a.button("ยืนยันการจ่าย", key=f"ok_{r['id']}", type="primary",
-                              disabled=not staff)
-                no = b.button("ไม่อนุมัติ", key=f"no_{r['id']}", disabled=not staff)
-                if ok or no:
-                    try:
-                        decide(r["id"], ok, qtys, staff)
-                    except (ValueError, psycopg2.errors.CheckViolation) as e:
-                        st.error(f"ทำรายการไม่ได้: {e}")
-                    else:
-                        ss.flash = f"บันทึกใบเบิก {r['id']} แล้ว"
-                        st.rerun()
-
-    with tab_stock:
-        stock_tab()
-
-    with tab_report:
-        report_tab()
-
-    with tab_receive:
-        items = {r["item_code"]: r for r in query(
-            "SELECT item_code, name, on_hand, unit FROM public.asset_items ORDER BY item_code")}
-        with st.form("receive", clear_on_submit=True):
-            code = st.selectbox("สินค้า", list(items), format_func=lambda c:
-                                f"{c} {items[c]['name']} (stock {items[c]['on_hand']})")
-            qty = st.number_input("จำนวนรับเข้า", min_value=0, step=1)
-            if st.form_submit_button("บันทึกรับเข้า"):
-                if not staff or not qty:
-                    st.error("กรอกชื่อผู้ทำรายการและจำนวนก่อน")
-                else:
-                    with db() as cur:
-                        cur.execute("UPDATE public.asset_items SET on_hand=on_hand+%s "
-                                    "WHERE item_code=%s", (qty, code))
-                        cur.execute("INSERT INTO public.asset_stock_movements (item_code, qty_change,"
-                                    " movement_type, created_by) VALUES (%s,%s,'receive',%s)",
-                                    (code, qty, staff))
-                    ss.flash = f"รับเข้า {code} จำนวน {qty} แล้ว"
-                    st.rerun()
+    pages = {
+        "รออนุมัติ": approve_tab,
+        "Stock": stock_tab,
+        "แก้ไขสินค้า": lambda: editor("สินค้า", "asset_items", "item_code",
+                                      "รหัสสินค้า", ITEM_FIELDS, "name"),
+        "พนักงาน": lambda: editor("พนักงาน", "asset_employees", "emp_code",
+                                  "รหัสพนักงาน", EMP_FIELDS, "name_th"),
+        "ยอดการเบิก": report_tab,
+        "รับเข้าสินค้า": receive_tab,
+        "ประวัติการแก้ไข": log_tab,
+    }
+    # โหลดเฉพาะเมนูที่เลือก จึงเร็วกว่าแบบแท็บ
+    pages[st.radio("เมนู", list(pages), horizontal=True, label_visibility="collapsed")]()
 
 
 def home_page():
     st.title("ระบบเบิกอุปกรณ์สำนักงาน")
     a, b = st.columns(2)
-    a.button("🛒 ผู้เบิกของ (USER)", key="dept_user", use_container_width=True,
+    a.button("🛒 ผู้เบิกของ (USER)", key="dept_user", width="stretch",
              on_click=ss.update, kwargs={"role": "user"})
-    b.button("🗂️ Admin (ASSET)", key="dept_admin", use_container_width=True,
+    b.button("🗂️ Admin (ASSET)", key="dept_admin", width="stretch",
              on_click=ss.update, kwargs={"role": "admin"})
 
 
+init_db()
 {"user": request_page, "admin": asset_page}.get(ss.get("role"), home_page)()
