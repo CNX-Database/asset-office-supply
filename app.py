@@ -573,7 +573,7 @@ def asset_page():
 def home_page():
     st.title("ระบบเบิกอุปกรณ์สำนักงาน")
     a, b = st.columns(2)
-    a.button("🛒 ผู้เบิกของ (USER)", key="dept_user", width="stretch",
+    a.button("🛒 เบิกของ (USER)", key="dept_user", width="stretch",
              on_click=ss.update, kwargs={"role": "user"})
     b.button("🗂️ Admin (ASSET)", key="dept_admin", width="stretch",
              on_click=ss.update, kwargs={"role": "admin"})
