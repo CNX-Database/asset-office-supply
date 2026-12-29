@@ -98,7 +98,7 @@ def log(cur, who, table, key, field, old, new, reason=""):
                  None if new is None else str(new), reason))
 
 
-def move(cur, code, change, kind, who, req_id=None):
+def move(cur, code, change, kind, who, req_id=None, note=""):
     """ปรับ stock จริง + บันทึกการเคลื่อนไหว คืนค่ายอดใหม่"""
     cur.execute("UPDATE public.asset_items SET on_hand = on_hand + %s "
                 "WHERE item_code=%s RETURNING on_hand", (change, code))
@@ -107,7 +107,7 @@ def move(cur, code, change, kind, who, req_id=None):
                 "movement_type, req_id, created_by) VALUES (%s,%s,%s,%s,%s)",
                 (code, change, kind, req_id, who))
     log(cur, who, "สินค้า", code, "on_hand", new - change, new,
-        f"ใบเบิก {req_id}" if req_id else kind)
+        f"จ่ายตามใบเบิก {req_id}" if req_id else f"รับเข้า {note}".strip())
     return new
 
 
@@ -369,10 +369,11 @@ def receive_tab():
         code = st.selectbox("สินค้า", list(items), format_func=lambda c:
                             f"{c} {items[c]['name']} (stock {items[c]['on_hand']})")
         qty = st.number_input("จำนวนรับเข้า", min_value=0, step=1)
+        note = st.text_input("หมายเหตุ เช่น เลขที่ PO (ไม่บังคับ)").strip()
         ok = st.form_submit_button("บันทึกรับเข้า")
     if ok and qty:
         with db() as cur:
-            move(cur, code, qty, "receive", ss.admin)
+            move(cur, code, qty, "receive", ss.admin, note=note)
         done(f"รับเข้า {code} จำนวน {qty} แล้ว")
 
 
@@ -424,7 +425,7 @@ def editor(title, table, pk, pk_label, fields, name_col):
             if choice == NEW else choice
         new = {col: field_input(label, kind, old.get(col), f"{prefix}_{col}")
                for col, label, kind in fields}
-        reason = st.text_input("เหตุผลที่แก้ไข (บังคับเมื่อแก้ stock)", key=f"{prefix}_why")
+        reason = st.text_input("สาเหตุที่เพิ่ม/แก้ไข (บังคับ)", key=f"{prefix}_why")
         ok = st.form_submit_button("บันทึก", type="primary")
     if not ok:
         return
@@ -441,6 +442,8 @@ def editor(title, table, pk, pk_label, fields, name_col):
         st.error("เพิ่มได้เฉพาะพนักงานรหัส TH")
     elif choice == NEW and key in listing:
         st.error("รหัสนี้มีอยู่แล้ว")
+    elif choice == NEW and not reason.strip():
+        st.error("กรุณาใส่สาเหตุที่เพิ่ม")
     elif choice == NEW:
         cols = [pk] + list(new)
         with db() as cur:
@@ -457,8 +460,8 @@ def editor(title, table, pk, pk_label, fields, name_col):
         changed = {c: v for c, v in new.items() if not same(c, old.get(c), v)}
         if not changed:
             st.info("ไม่มีข้อมูลที่เปลี่ยน")
-        elif "on_hand" in changed and not reason.strip():
-            st.error("กรุณาใส่เหตุผลที่ปรับ stock")
+        elif not reason.strip():
+            st.error("กรุณาใส่สาเหตุที่แก้ไข")
         else:
             try:
                 with db() as cur:
@@ -483,16 +486,53 @@ def editor(title, table, pk, pk_label, fields, name_col):
 
 
 def log_tab():
-    rows = query("""SELECT to_char(changed_at AT TIME ZONE 'Asia/Bangkok',
-                           'DD/MM/YYYY HH24:MI') AS "เวลา", changed_by AS "ผู้แก้",
-                           table_name AS "ข้อมูล", record_key AS "รหัส", field AS "ช่อง",
-                           old_value AS "จาก", new_value AS "เป็น", reason AS "เหตุผล"
-                    FROM public.asset_audit_log ORDER BY id DESC LIMIT 1000""")
-    if not rows:
-        st.caption("ยังไม่มีการแก้ไข")
+    view = st.radio("ดูแบบ", ["ภาพรวม", "รายสินค้า", "พนักงาน"], horizontal=True)
+    today = datetime.now(timezone(timedelta(hours=7))).date()
+    picked = st.date_input("ช่วงวันที่แก้ไข", (today - timedelta(days=365), today),
+                           format="DD/MM/YYYY")
+    if len(picked) != 2:
+        st.info("เลือกวันเริ่มต้นและวันสิ้นสุด")
         return
-    st.dataframe(rows, hide_index=True, width="stretch")
-    csv_button(rows, "audit_log.csv")
+    where = "(changed_at AT TIME ZONE 'Asia/Bangkok')::date BETWEEN %s AND %s"
+    args = list(picked)
+    if view == "พนักงาน":
+        where += " AND table_name='พนักงาน'"
+    elif view == "รายสินค้า":
+        items = {r["item_code"]: r for r in query(
+            "SELECT item_code, name, on_hand, unit FROM public.asset_items ORDER BY item_code")}
+        code = st.selectbox("สินค้า (พิมพ์ค้นหาได้)", list(items),
+                            format_func=lambda c: f"{c} {items[c]['name']}")
+        st.metric("stock จริงปัจจุบัน", f"{items[code]['on_hand']} {items[code]['unit']}")
+        where += " AND table_name='สินค้า' AND record_key=%s"
+        args.append(code)
+    rows = query(f"""SELECT to_char(changed_at AT TIME ZONE 'Asia/Bangkok',
+                            'DD/MM/YYYY HH24:MI') AS "วันเวลา", table_name AS "ข้อมูล",
+                            record_key AS "รหัส", field, old_value AS "จาก",
+                            new_value AS "เป็น", reason AS "สาเหตุ", changed_by AS "ผู้แก้"
+                     FROM public.asset_audit_log WHERE {where} ORDER BY id DESC""", args)
+    if not rows:
+        st.caption("ไม่มีการแก้ไขตามที่เลือก")
+        return
+    labels = {col: label for col, label, _ in ITEM_FIELDS + EMP_FIELDS}
+    labels["status"] = "สถานะ"
+    table = [{("ช่องที่แก้" if k == "field" else k):
+              (labels.get(v, v) if k == "field" else v) for k, v in r.items()} for r in rows]
+    if view == "ภาพรวม":
+        goods = [r for r in table if r["ข้อมูล"] == "สินค้า"]
+        if goods:
+            names = {r["item_code"]: r["name"] for r in query(
+                "SELECT item_code, name FROM public.asset_items")}
+            summary = {}
+            for r in goods:      # เรียงใหม่สุดก่อน ตัวแรกที่เจอคือครั้งล่าสุด
+                x = summary.setdefault(r["รหัส"], {
+                    "รหัส": r["รหัส"], "สินค้า": names.get(r["รหัส"], ""),
+                    "จำนวนรายการแก้": 0, "แก้ล่าสุด": r["วันเวลา"]})
+                x["จำนวนรายการแก้"] += 1
+            st.subheader("สรุปรายสินค้า")
+            st.dataframe(list(summary.values()), hide_index=True, width="stretch")
+    st.subheader(f"รายการแก้ไข {len(table)} รายการ")
+    st.dataframe(table, hide_index=True, width="stretch")
+    csv_button(table, "audit_log.csv")
 
 
 def asset_page():
