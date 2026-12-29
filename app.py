@@ -8,7 +8,7 @@ import psycopg2
 import streamlit as st
 from psycopg2.extras import RealDictCursor
 
-st.set_page_config(page_title="เบิกอุปกรณ์สำนักงาน", page_icon="📦", layout="wide")
+st.set_page_config(page_title="CNX Office Supply", page_icon="icon.png", layout="wide")
 st.markdown("""<style>
 [class*="st-key-dept_"] button {height:120px; border:2px solid #1F4E79;
   border-radius:14px; background:rgba(31,78,121,.08);}
