@@ -224,13 +224,20 @@ def request_page():
     if not stock:
         st.info("ยังไม่มีสินค้าในระบบ")
         return
-    c1, c2 = st.columns(2)
-    cat = c1.selectbox("หมวดหมู่", sorted({s["category"] for s in stock}))
-    group = c2.selectbox("Item Group", sorted(
-        {s["item_group"] for s in stock if s["category"] == cat}))
-    items = [s for s in stock if s["category"] == cat and s["item_group"] == group]
+    by_id = {s["item_code"]: s for s in stock}
+    found = st.selectbox("🔍 ค้นหาสินค้า (พิมพ์ชื่อหรือรหัส)", list(by_id), index=None,
+                         format_func=lambda c: f"{c} {by_id[c]['name']}",
+                         placeholder="พิมพ์เพื่อค้นหา เช่น ปากกา", key="search_item")
+    if found:
+        items = [by_id[found]]
+    else:
+        c1, c2 = st.columns(2)
+        cat = c1.selectbox("หมวดหมู่", sorted({s["category"] for s in stock}))
+        group = c2.selectbox("Item Group", sorted(
+            {s["item_group"] for s in stock if s["category"] == cat}))
+        items = [s for s in stock if s["category"] == cat and s["item_group"] == group]
     # อยู่ใน form: กด + / - แล้วหน้าไม่โหลดใหม่ จนกว่าจะกดปุ่มเพิ่ม
-    with st.form(f"pick_{cat}_{group}", border=False):
+    with st.form(f"pick_{found or (cat, group)}", border=False):
         for s in items:
             code, avail = s["item_code"], max(s["available"], 0)
             ss[f"q_{code}"] = min(ss.cart.get(code, 0), avail)
@@ -314,12 +321,24 @@ def report_tab():
         st.caption("ไม่มีใบเบิกในช่วงนี้")
         return
     df = pd.DataFrame(rows)
-    paid = df[df["สถานะ"] == "อนุมัติ"]
-    if not paid.empty:
-        st.subheader("ยอดจ่ายจริงแยกตามฝ่าย")
-        st.dataframe(paid.groupby(["ฝ่าย", "รหัส", "สินค้า", "หน่วย"], as_index=False,
-                                  dropna=False)["จ่าย"].sum(),
-                     hide_index=True, width="stretch")
+    paid = df[(df["สถานะ"] == "อนุมัติ") & (df["จ่าย"] > 0)]
+    st.subheader("ยอดจ่ายจริงแยกตามฝ่าย")
+    depts = [r["name"] for r in query(
+        "SELECT name FROM public.asset_departments ORDER BY sort_order, name")]
+    dept = st.pills("เลือกฝ่าย", ["ทั้งหมด"] + depts, default="ทั้งหมด") or "ทั้งหมด"
+    view = paid if dept == "ทั้งหมด" else paid[paid["ฝ่าย"] == dept]
+    if view.empty:
+        st.caption("ยังไม่มีการจ่ายในช่วงนี้")
+    else:
+        keys = ["รหัส", "สินค้า", "หน่วย"]
+        if dept == "ทั้งหมด":
+            keys = ["ฝ่าย"] + keys
+        summary = view.groupby(keys, as_index=False, dropna=False).agg(
+            **{"จำนวนครั้ง": ("เลขใบเบิก", "nunique"), "จ่าย": ("จ่าย", "sum")})
+        st.dataframe(summary, hide_index=True, width="stretch")
+        a, b = st.columns(2)
+        a.metric("เบิกสะสม (ครั้ง / ใบเบิก)", view["เลขใบเบิก"].nunique())
+        b.metric("รวมจำนวนที่จ่าย (ชิ้น)", f"{int(view['จ่าย'].sum()):,}")
     st.subheader("รายการใบเบิกทั้งหมด")
     st.dataframe(df, hide_index=True, width="stretch")
     csv_button(rows, "requisitions.csv")
