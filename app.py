@@ -269,9 +269,15 @@ def request_page():
 
 
 def csv_button(rows, filename):
-    # utf-8-sig เพื่อให้ Excel อ่านภาษาไทยได้
-    data = pd.DataFrame(rows).to_csv(index=False).encode("utf-8-sig")
-    st.download_button("ดาวน์โหลด CSV", data, filename, "text/csv")
+    from io import BytesIO
+    buf = BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        pd.DataFrame(rows).to_excel(writer, index=False, sheet_name="data")
+        for col in writer.sheets["data"].columns:
+            width = max(len(str(c.value or "")) for c in col)
+            writer.sheets["data"].column_dimensions[col[0].column_letter].width = min(width + 3, 60)
+    st.download_button("ดาวน์โหลด Excel", buf.getvalue(), filename.replace(".csv", ".xlsx"),
+                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
 def stock_tab():
@@ -339,7 +345,6 @@ def report_tab():
         a, b = st.columns(2)
         a.metric("เบิกสะสม (ครั้ง / ใบเบิก)", view["เลขใบเบิก"].nunique())
         b.metric("รวมจำนวนที่จ่าย (ชิ้น)", f"{int(view['จ่าย'].sum()):,}")
-      
     listed = df if dept == "ทั้งหมด" else df[df["ฝ่าย"] == dept]
     st.subheader(f"รายการใบเบิก: {dept}")
     if listed.empty:
