@@ -339,9 +339,14 @@ def report_tab():
         a, b = st.columns(2)
         a.metric("เบิกสะสม (ครั้ง / ใบเบิก)", view["เลขใบเบิก"].nunique())
         b.metric("รวมจำนวนที่จ่าย (ชิ้น)", f"{int(view['จ่าย'].sum()):,}")
-    st.subheader("รายการใบเบิกทั้งหมด")
-    st.dataframe(df, hide_index=True, width="stretch")
-    csv_button(rows, "requisitions.csv")
+      
+    listed = df if dept == "ทั้งหมด" else df[df["ฝ่าย"] == dept]
+    st.subheader(f"รายการใบเบิก: {dept}")
+    if listed.empty:
+        st.caption("ฝ่ายนี้ไม่มีใบเบิกในช่วงนี้")
+        return
+    st.dataframe(listed, hide_index=True, width="stretch")
+    csv_button(listed.to_dict("records"), f"requisitions_{dept}.csv")
 
 
 def done(message):
